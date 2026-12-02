@@ -1,0 +1,110 @@
+name: QwenPaw Windows application validation
+on:
+  push:
+    branches: [liuyu/qwenpaw-windows-e2e-20261202]
+permissions:
+  contents: read
+jobs:
+  windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: npm
+      - name: Install pinned QwenPaw in an isolated venv
+        id: python-runtime
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/qwenpaw-venv"
+          py="$RUNNER_TEMP/qwenpaw-venv/Scripts/python.exe"
+          "$py" -m pip install 'qwenpaw==2.2.1' 'agentscope==2.0.7.post1' 'reme-ai==0.4.1.11'
+          "$py" -m pip check
+      - name: Run the native plugin tests
+        shell: bash
+        run: |
+          py="$RUNNER_TEMP/qwenpaw-venv/Scripts/python.exe"
+          "$py" tests/unit/hooks/qwenpaw-plugin/test_plugin.py
+          "$py" -c 'import os,sys,platform; print(platform.platform(),sys.version,hasattr(os,"fchmod")); assert os.name=="nt" and not hasattr(os,"fchmod")'
+      - name: Build and unpack exact before and after candidates
+        id: package
+        if: ${{ !cancelled() && steps.python-runtime.outcome == 'success' }}
+        run: |
+          $after = "e4fe7a10195949b43b33dfb322d334204c7397a5"
+          $before = "e702d560582b275ae11b53b815bd7fc9393bad1e"
+          $actual = (git rev-parse HEAD~1).Trim()
+          if ($actual -ne $after) { throw "Unexpected source $actual" }
+          $changed = @(git diff --name-only $after HEAD)
+          if (@($changed | Where-Object {$_ -notin @(".github/fixtures/qwenpaw-windows-app.py",".github/workflows/qwenpaw-windows-validation.yml")}).Count -gt 0) { throw "Candidate source changed" }
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:RUNNER_TEMP "qwenpaw-validation"
+          $control = Join-Path $env:RUNNER_TEMP "qwenpaw-control"
+          git worktree add --detach $control $before
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nodeModules = Join-Path $env:GITHUB_WORKSPACE "node_modules"
+          New-Item -ItemType Junction -Path (Join-Path $control "node_modules") -Target $nodeModules
+          foreach ($side in @("after", "before")) {
+            $package = Join-Path $root $side
+            New-Item -ItemType Directory -Path $package -Force | Out-Null
+            if ($side -eq "before") { Push-Location $control } else { Push-Location $env:GITHUB_WORKSPACE }
+            git rev-parse HEAD
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm pack --ignore-scripts --pack-destination $package
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+            $tar = (Get-ChildItem -LiteralPath $package -Filter "*.tgz").FullName
+            Get-FileHash -LiteralPath $tar -Algorithm SHA256
+            tar.exe -xzf $tar -C $package
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            New-Item -ItemType Junction -Path (Join-Path $package "package/node_modules") -Target $nodeModules
+          }
+      - name: Run Windows QwenPaw application and check real OTLP delivery
+        id: native-app
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          $py = Join-Path $env:RUNNER_TEMP "qwenpaw-venv/Scripts/python.exe"
+          $root = Join-Path $env:RUNNER_TEMP "qwenpaw-validation"
+          $node = (Get-Command node.exe).Source
+          & $py .github/fixtures/qwenpaw-windows-app.py --side after --node $node --package "$root/after/package" --root "$root/after-run"
+      - name: Validate the application output with the Pilot strict event contract
+        if: ${{ !cancelled() && steps.native-app.outcome == 'success' }}
+        run: |
+          node --input-type=module -e "import {writeFileSync} from 'node:fs'; import {JSONL_VALIDATOR_JS} from './scripts/e2e/lib/e2e-scenarios.mjs'; writeFileSync('strict-events.cjs',JSONL_VALIDATOR_JS)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:_JV_LOG_DIR = Join-Path $env:RUNNER_TEMP "qwenpaw-validation/after-run/pilot-data/logs/output"
+          $env:E2E_JSONL_STRICT = "1"
+          $env:E2E_JSONL_AGENT_FILTER = "qwenpaw"
+          node strict-events.cjs
+      - name: Verify unpatched Python 3.12 drops its native source events
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          $py = Join-Path $env:RUNNER_TEMP "qwenpaw-venv/Scripts/python.exe"
+          $root = Join-Path $env:RUNNER_TEMP "qwenpaw-validation"
+          $node = (Get-Command node.exe).Source
+          & $py .github/fixtures/qwenpaw-windows-app.py --side before --node $node --package "$root/before/package" --root "$root/before-run" --expect-broken
+      - name: Pilot deployment, ingestion, and trace tests on Windows
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: npm exec -- vitest run tests/unit/inputs/qwenpaw-log-input.test.ts tests/unit/flushers/qwenpaw-trace-converter.test.ts tests/unit/flushers/qwenpaw-lifecycle-flusher.test.ts tests/unit/flushers/qwenpaw-payload-store.test.ts tests/unit/deployment/qwenpaw-definition.test.ts tests/unit/deploy/qwenpaw-plugin-cleanup.test.mjs tests/integration/qwenpaw-turn-restart.test.ts --maxWorkers=2 --minWorkers=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qwenpaw-windows-validation
+          path: |
+            ${{ runner.temp }}/qwenpaw-validation/*-run/result.json
+            ${{ runner.temp }}/qwenpaw-validation/*-run/observations.json
+            ${{ runner.temp }}/qwenpaw-validation/*-run/*.log
+            ${{ runner.temp }}/qwenpaw-validation/after-run/pilot-data/logs/output/*.jsonl
+          retention-days: 7
